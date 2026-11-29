@@ -8,7 +8,7 @@ class Quadruped_Env(gym.Env):
         super(Quadruped_Env, self).__init__()
 
         if xml_path is None:
-            xml_path = 'mjcf/rough_scene.xml'
+            xml_path = 'mjcf/flat_scene.xml'
 
         self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(self.model)
@@ -177,6 +177,13 @@ class Quadruped_Env(gym.Env):
             0
         )
         return vel[:3]
+
+    def _get_body_ang_vel(self):
+        # base_ang_vel sensor is in the world frame; rotate it into the base frame so that
+        # [0], [1], [2] are the roll, pitch and yaw rates.
+        world_ang_vel = self.data.sensordata[self.adr_ang_vel : self.adr_ang_vel + 3]
+        R = self.data.xmat[self.base_body_id].reshape(3, 3)   # base -> world
+        return R.T @ world_ang_vel
     
     def _get_rpy(self):
         # Mujoco Quat is [w, x, y, z]
@@ -332,8 +339,6 @@ class Quadruped_Env(gym.Env):
             print("-------REWARD TERMS------")
             print(f"Forward Reward: {reward_terms['r_forward']}")
             print(f"Ang Vel Reward: {reward_terms['r_ang_vel']}")
-            print(f"Z Velocity penalty : {reward_terms['r_z_vel']}")
-            print(f"Height Penalty: {reward_terms['r_height']}")
             print(f"Air Time Reward: {reward_terms['r_air_time']}")
             print(f"Orientation Penalty: {penalty_terms['r_orient']}")
             print(f"Pose Penalty: {penalty_terms['r_pose']}")
@@ -454,19 +459,22 @@ class Quadruped_Env(gym.Env):
 
         #FORWARD VELOCITY REWARD
         error = (body_vel[0] - self.command[0])**2 + (body_vel[1] - self.command[1])**2
-        r_forward = 6.0 * np.exp(- 5*error)
+        r_forward = 8.0 * np.exp(- 5*error)
 
         #Angular Velocity Tracking 
         error_ang_vel = (ang_vel[2] - self.target_ang_velocity[2])**2
-        r_ang_vel = 1.0 * np.exp(- 5*error_ang_vel)
+        r_ang_vel = 2.5 * np.exp(- 5*error_ang_vel)
 
+        '''
         #Height penalty
         z_length = self.data.qpos[2]
         r_height = - 20* (z_length - 0.27)**2
 
         #Z velocity Penalty
+        
         z_vel = body_vel[2]
         r_z_vel = -2* (z_vel - self.command[2])**2
+        '''
 
         #Action Smoothness Penalty
         r_smooth = -1.0 * np.sum(np.square(action - prev_action)) - 0.5*np.sum(np.square(action - prev_prev))
@@ -478,7 +486,7 @@ class Quadruped_Env(gym.Env):
         c_rr = self._contact_state(self.adr_cf_rr, 3, True)
 
         #Roll and pitch penalties 
-        r_omega_xy = - 0.1 * (ang_vel[0]**2 + ang_vel[1]**2)
+        r_omega_xy = - 1.5 * (ang_vel[0]**2 + ang_vel[1]**2)
 
         #Orientation Penalty
         projected_gravity = self.data.sensordata[self.adr_imu_ori : self.adr_imu_ori + 4]
@@ -547,7 +555,7 @@ class Quadruped_Env(gym.Env):
 
         penalties = r_smooth + r_pose + r_slip + r_energy + r_orient + r_omega_xy + r_terminated + r_clear
 
-        total = r_forward + r_ang_vel + r_z_vel + r_height + r_air_time + penalties
+        total = r_forward + r_ang_vel + r_air_time + penalties
 
         penalty_terms = {
             "r_smooth": r_smooth,
@@ -563,8 +571,6 @@ class Quadruped_Env(gym.Env):
         reward_terms = {
             "r_forward" : r_forward,
             "r_ang_vel" : r_ang_vel,
-            "r_z_vel" : r_z_vel,
-            "r_height" : r_height,
             "r_air_time" : r_air_time
         }
 
@@ -578,7 +584,10 @@ class Quadruped_Env(gym.Env):
     # TERMINATION CONDITION
     def _is_fallen(self):
         z_height = self.data.qpos[2]
-        return z_height < 0.18
+        roll, pitch = self._get_rpy()
+        if np.abs(roll) > np.deg2rad(29) or np.abs(pitch) > np.deg2rad(34) or z_height < 0.18:
+            return True
+        return False
 
     def render(self, mode='human'):
         if self.viewer is None:

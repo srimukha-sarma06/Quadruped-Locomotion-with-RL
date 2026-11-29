@@ -1,5 +1,5 @@
 from stable_baselines3 import PPO
-from quadruped_env import Quadruped_Env
+from quadruped_env_paper_2 import Quadruped_Env
 from stable_baselines3.common.vec_env import VecNormalize, SubprocVecEnv
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
@@ -18,7 +18,7 @@ if __name__ == '__main__':
 
     def make_env():
         def _init():
-            env = Quadruped_Env(render_mode='human')
+            env = Quadruped_Env(render_mode='human', xml_path="mjcf/flat_scene.xml", enable_curriculum=True)
             env.enable_curriculum = True
             env = Monitor(env)
             return env
@@ -36,7 +36,7 @@ if __name__ == '__main__':
 
     policy_kwargs = dict(
         activation_fn = nn.Tanh,
-        net_arch = dict(pi=[128, 128], vf=[128, 128]),
+        net_arch = dict(pi=[512, 256, 128], vf=[512, 256, 128]),
         log_std_init = -2.0
     )
 
