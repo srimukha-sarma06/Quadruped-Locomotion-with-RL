@@ -6,3 +6,26 @@ custom_env_final.py
 /logs
 /ppo_logs_3
 /working_gaits
+
+# MuJoCo models and meshes
+*.xml
+*.STL
+*.stl
+*.obj
+*.dae
+/mjcf
+/meshes
+
+# Trained models, normalization stats, checkpoints
+*.pkl
+*.zip
+*.pt
+*.pth
+/best_model
+/checkpoints
+
+# Logs
+/logs
+/ppo_logs_3
+*.log
+events.out.tfevents.*

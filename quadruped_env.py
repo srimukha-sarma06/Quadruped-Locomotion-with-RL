@@ -2,19 +2,18 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 import mujoco
-
 class Quadruped_Env(gym.Env):
     metadata = {'render_modes' : ['human'], "render_fps": 60}
-    def __init__(self, render_mode=None, xml_path=None):
+    def __init__(self, render_mode=None, xml_path=None, enable_curriculum = True):
         super(Quadruped_Env, self).__init__()
 
         if xml_path is None:
-            xml_path = 'flat_scene.xml'
+            xml_path = 'mjcf/rough_scene.xml'
 
         self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(self.model)
 
-        self.enable_curriculum = True
+        self.enable_curriculum = enable_curriculum
 
         self.render_mode = render_mode
         self.sim = None
@@ -68,8 +67,11 @@ class Quadruped_Env(gym.Env):
         #target angular velocity 
         self.target_ang_velocity = np.array([0.0, 0.0, 0.0])
 
-        #target orientation
-        self.target_orientation = np.array([0.0, 0.0, 1.0])
+        #randomizer multiplier for vel 
+        self.random_mult = np.array([-1.0, 1.0])
+
+        #maximum robot velocity
+        self.max_speed = 1.0
 
         #Joint ids
         self.adr_lin_vel    = self.model.sensor_adr[self.model.sensor("base_lin_vel").id]
@@ -119,23 +121,17 @@ class Quadruped_Env(gym.Env):
         self.kd_leg = np.array([self.Kd_leg, self.Kd_leg, self.Kd_hip])
         self.Kd = np.tile(self.kd_leg, 4)
 
-        #torque monitoring 
-        self.torques = np.zeros(12)
-        self.prev_torques = np.zeros(12)
-
         assert self.model.nu == 12, "Expected 12 torque actuators"
 
         #Air time for feet
         self.air_time = np.array([0.0, 0.0, 0.0, 0.0]) #(FL, FR, RL, RR)
         self.last_contact_state = np.array([0.0, 0.0, 0.0, 0.0])
+        self.air_time_threshold = 0.2   # swing duration (s) that earns zero reward
+        self.air_time_max = 0.4         # cap on counted swing duration (s)
+        self.air_time_weight = 2.0
 
         #default command velocity
         self.command = np.array([0.6, 0.0, 0.0])
-
-        #phase reward
-        self.gait_freq = 1.5
-        self.phase = 0.0
-        self.phase_offsets = np.array([0.0, np.pi, np.pi, 0.0]) 
 
         self.site_ids = {
             "FL": mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "FL_foot"),
@@ -143,6 +139,11 @@ class Quadruped_Env(gym.Env):
             "RL": mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "RL_foot"),
             "RR": mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "RR_foot"),
         }
+
+        # Used to measure foot clearance above the terrain below the foot (ray cast from the foot site).
+        # The foot geom belongs to the shank body, which is excluded from the ray.
+        self.foot_body_ids = {"FL": self.fid_fl, "FR": self.fid_fr, "RL": self.fid_rl, "RR": self.fid_rr}
+        self.foot_radius = self.model.geom_size[mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "FL")][0]
 
         # Initialize last_action
         self.last_action = np.zeros(12)
@@ -156,7 +157,7 @@ class Quadruped_Env(gym.Env):
 
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(12,), dtype=np.float32) #.Box for continuos and .Discrete for discrete
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf,
-                                            shape=(52,), dtype=np.float32)
+                                            shape=(55,), dtype=np.float32)
         
         self.reset()
 
@@ -215,11 +216,29 @@ class Quadruped_Env(gym.Env):
     def _foot_height(self, site_name):
         site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, site_name)
         return self.data.site_xpos[site_id][2]
-    
+
+    def _foot_clearance(self, site_name):
+        # Height of the foot sole above the terrain directly below it (not world-frame z).
+        site_id = self.site_ids[site_name]
+        origin = self.data.site_xpos[site_id].copy()
+        geomid = np.zeros(1, dtype=np.int32)
+        dist = mujoco.mj_ray(
+            self.model, self.data, origin, np.array([0.0, 0.0, -1.0]),
+            None, 1, self.foot_body_ids[site_name], geomid
+        )
+        if dist < 0:   # nothing below the foot
+            return origin[2] - self.foot_radius
+        return max(dist - self.foot_radius, 0.0)
+
     def _get_curriculum(self):
+        #Only uses curriculum if enable_curriculum is true
         if self.enable_curriculum:
             t = self.total_timesteps * self.num_envs
-            k = 1 - np.cos(np.pi * 1e-8 * t)
+            # curriculum to gradually increase the penalties as the training goes on. Done using cos(wt) where w uses the the total training steps.
+            if t <= 25e6:
+                k = 1 - np.cos(2 * np.pi * 1e-8 * t)
+            else:
+                k = 1
         else:
             k = 1
         return k
@@ -239,24 +258,33 @@ class Quadruped_Env(gym.Env):
 
         contacts = np.array([c_fl, c_fr, c_rl, c_rr]).astype(np.float32)
 
-        commands = self.command
+        lin_vel_commands = self.command
+        ang_vel_command = self.target_ang_velocity
     
         projected_gravity = self.data.sensordata[self.adr_imu_ori : self.adr_imu_ori + 4]
-        norm_term = 0.0
-        for i in range(len(projected_gravity)):
-            norm_term += projected_gravity[i]**2
-        
-        norm_term = norm_term**0.5
-        projected_gravity = projected_gravity / norm_term
-
         w, x, y, z = projected_gravity
         g_x = 2*(x*z - w*y)
         g_y = 2*(y*z + w*x)
-        g_z = w**2 - x**2 - y**2 + z**2
+        g_z = 1 - 2*(x*x + y*y)
+
         gravity = np.array([g_x, g_y, g_z])
 
         last_action = self.last_action
+        '''
+        observations contain:
+        joint positions(12)
+        joint velocities(12)
+        base angular velocity(3)
+        base linear velocity(3)
+        gravity from the projected gravity(3)
+        last action(12)
+        contacts of the feet(4)
+        velocity command(3)
+        ang velocity command(3)
 
+        Overall dimensions :- 55
+
+        '''
         obs = np.concatenate([
             qpos,
             qvel,
@@ -265,7 +293,8 @@ class Quadruped_Env(gym.Env):
             gravity,
             last_action,
             contacts,
-            commands
+            lin_vel_commands,
+            ang_vel_command
         ])
 
         return obs.astype(np.float32)
@@ -274,14 +303,12 @@ class Quadruped_Env(gym.Env):
         action = np.clip(action, -1.0, 1.0) 
         q_des = self.q_default + action * self.q_range
 
-        self.prev_torques = self.torques.copy()
-
         for _ in range(20):
             q = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
             qd = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
-            self.torques = self.Kp * (q_des - q) - self.Kd * qd
-            self.torques = np.clip(self.torques, -self.torque_limit, self.torque_limit)
-            self.data.ctrl[:] = self.torques
+            torques = self.Kp * (q_des - q) - self.Kd * qd
+            torques = np.clip(torques, -self.torque_limit, self.torque_limit)
+            self.data.ctrl[:] = torques
             mujoco.mj_step(self.model, self.data)
 
         self.step_count += 1
@@ -292,38 +319,39 @@ class Quadruped_Env(gym.Env):
 
         self.prev_action = self.last_action.copy()
 
-        #torque difference
-        torque_diff = np.sqrt(np.mean((self.torques - self.prev_torques)**2))
-
         # FIX 1: Update action BEFORE observation
         self.last_action = action.copy()
         
         obs = self._get_obs()
         
         # Reward
-        reward, r_forward, r_pose, r_smooth, r_ang_vel,r_omega_xy,r_z_vel, r_height, r_clear, r_slip,r_energy,r_orient, body_vel, ang_vel = self._compute_reward(action, self.prev_action, self.prev_prev)
+        reward, reward_terms, penalty_terms, body_state = self._compute_reward(torques, action, self.prev_action, self.prev_prev)
         terminated = self._is_fallen()
         truncated = self.step_count >= self.max_steps
         if terminated or truncated:
-            print(f"Forward Reward: {r_forward}")
-            print(f"Pose Penalty: {r_pose}")
-            print(f"Angular(XY) Penalty: {r_omega_xy}")
-            print(f"Clearance Penalty: {r_clear}")
-            print(f"Slip Penalty: {r_slip}")
-            print(f"Height Penalty: {r_height}")
-            print(f"Smoothness Penalty: {r_smooth}")
-            print(f"Ang Vel Reward: {r_ang_vel}")
-            print(f"Z Velocity penalty : {r_z_vel}")
-            print(f"Energy Penalty: {r_energy}")
-            print(f"Orientation Penalty: {r_orient}")
-            print("------TOTAL REWARD & Torques------")
+            print("-------REWARD TERMS------")
+            print(f"Forward Reward: {reward_terms['r_forward']}")
+            print(f"Ang Vel Reward: {reward_terms['r_ang_vel']}")
+            print(f"Z Velocity penalty : {reward_terms['r_z_vel']}")
+            print(f"Height Penalty: {reward_terms['r_height']}")
+            print(f"Air Time Reward: {reward_terms['r_air_time']}")
+            print(f"Orientation Penalty: {penalty_terms['r_orient']}")
+            print(f"Pose Penalty: {penalty_terms['r_pose']}")
+            print(f"Angular(XY) Penalty: {penalty_terms['r_omega_xy']}")
+            print(f"Smoothness Penalty: {penalty_terms['r_smooth']}")
+            print(f"Energy Penalty: {penalty_terms['r_energy']}")
+            print(f"Slip penalty: {penalty_terms['r_slip']}")
+            print(f"Clearance Penalty: {penalty_terms['r_clear']}")
+            print(f"Termination Penalty: {penalty_terms['r_terminated']}")
+            print("------TOTAL REWARD------")
             print(reward)
-            print(f"Torque Difference: {torque_diff}")
-            print("------ANGULAR VELOCITY--")
-            print(f"Angular Velocity : {ang_vel[0]}x, {ang_vel[1]}y, {ang_vel[2]}z")
-            print("-----BODY VEL AND COMMAND VEL----")
-            print(f"body vel: {body_vel[0]}")
-            print(f"Command Velocity : {self.command[0]}")
+            print(f"Total Timesteps: {self.total_timesteps * self.num_envs}")
+            #print(f"Curriculum Factor: {k}")
+            print("------ COMMANDS --------")
+            print(f"LIN VEL COMMAND: {self.command}")
+            print(f"body vel: {body_state['body_vel'][0]}x, {body_state['body_vel'][1]}y, {body_state['body_vel'][2]}z")
+            print(f"ANG VEL COMMAND: {self.target_ang_velocity}")
+            print(f"Angular Velocity : {body_state['ang_vel'][0]}x, {body_state['ang_vel'][1]}y, {body_state['ang_vel'][2]}z")
             print("------------------------")
             
         return obs, reward, terminated, truncated, {}
@@ -355,9 +383,6 @@ class Quadruped_Env(gym.Env):
         self.kd_leg = np.array([self.Kd_leg, self.Kd_leg, self.Kd_hip])
         self.Kd = np.tile(self.kd_leg, 4)
 
-        #reset phase 
-        self.phase = 0.0
-
         # 1. Reset Internal State
         self.step_count = 0
         self.last_action = np.zeros(12)  # Clear history
@@ -365,17 +390,44 @@ class Quadruped_Env(gym.Env):
         self.prev_prev = np.zeros(12)
         self.prev = 0.0
         self.prev_contacts = [False, False, False, False]
+        self.air_time = np.zeros(4)
 
-        # 2. Randomize Command (Target Velocity)
-        if self.total_timesteps * self.num_envs <= 10e6:
-            target_vx = np.random.uniform(0.3, 0.5)
+        # 2. Randomize Command while gradually increasing the range of the randomness
+        if self.enable_curriculum:
+            if self.total_timesteps * self.num_envs <= 10e6:
+                target_vx = np.random.uniform(0.3, 0.5)
+                target_vy = np.random.uniform(0.3, 0.5)
+                target_wz = np.random.uniform(0.0, 0.5)
+            else:
+                target_vx = np.random.uniform(0.0, 1.0)
+                target_vy = np.random.uniform(0.0, 1.0)
+                target_wz = np.random.uniform(0.0, 1.0)
         else:
-            target_vx = np.random.uniform(0.4, 1.0)
-        self.command = np.array([target_vx, 0.0, 0.0]) 
+            target_vx = np.random.uniform(0.0, 1.0)
+            target_vy = np.random.uniform(0.0, 1.0)
+            target_wz = np.random.uniform(0.0, 1.0)
+
+        vx_mult = np.random.choice(self.random_mult)
+        vy_mult = np.random.choice(self.random_mult)
+        wz_mult = np.random.choice(self.random_mult)
+
+        target_vx *= vx_mult
+        target_vy *= vy_mult
+        target_wz *= wz_mult
+
+        speed = np.hypot(target_vx, target_vy)
+        if speed > self.max_speed:
+            scale = self.max_speed / speed
+            target_vx *= scale
+            target_vy *= scale
+        self.command = np.array([vx_mult*target_vx, vy_mult*target_vy, 0.0]) 
+        self.target_ang_velocity = np.array([0.0, 0.0, wz_mult*target_wz])
+
+
 
         # 3. Reset Pose (Standing)
         self.data.qpos[7:19] = self.q_default
-        self.data.qpos[2] = 0.4  
+        self.data.qpos[2] = 0.3  
         self.data.qpos[3:7] = [1, 0, 0, 0] 
 
         # 4. Add Noise (Domain Randomization)
@@ -389,7 +441,7 @@ class Quadruped_Env(gym.Env):
         obs = self._get_obs()
         return obs, {}
     
-    def _compute_reward(self, action, prev_action, prev_prev):
+    def _compute_reward(self, torques, action, prev_action, prev_prev):
 
         q = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
         qd = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
@@ -402,7 +454,7 @@ class Quadruped_Env(gym.Env):
 
         #FORWARD VELOCITY REWARD
         error = (body_vel[0] - self.command[0])**2 + (body_vel[1] - self.command[1])**2
-        r_forward = 5.0 * np.exp(- 5*error)
+        r_forward = 6.0 * np.exp(- 5*error)
 
         #Angular Velocity Tracking 
         error_ang_vel = (ang_vel[2] - self.target_ang_velocity[2])**2
@@ -410,27 +462,38 @@ class Quadruped_Env(gym.Env):
 
         #Height penalty
         z_length = self.data.qpos[2]
-        r_height = - 20* (z_length - 0.28)**2
+        r_height = - 20* (z_length - 0.27)**2
 
         #Z velocity Penalty
         z_vel = body_vel[2]
-        r_z_vel = -5 * (z_vel - self.command[2])**2
+        r_z_vel = -2* (z_vel - self.command[2])**2
 
         #Action Smoothness Penalty
-        r_smooth = -1.0 * np.sum(np.square(action - prev_action)) 
+        r_smooth = -1.0 * np.sum(np.square(action - prev_action)) - 0.5*np.sum(np.square(action - prev_prev))
 
-        #Roll and pitch penalties 
-        r_omega_xy = - 0.5 * (ang_vel[0]**2 + ang_vel[1]**2)
-
-        #Joint Pose penalty
-        r_pose = -0.5 * np.sum((q - self.q_default)**2)
-
-        #Foot slip penalty
+        #Foot Contacts
         c_fl = self._contact_state(self.adr_cf_fl, 0, True)
         c_fr = self._contact_state(self.adr_cf_fr, 1, True)
         c_rl = self._contact_state(self.adr_cf_rl, 2, True)
         c_rr = self._contact_state(self.adr_cf_rr, 3, True)
 
+        #Roll and pitch penalties 
+        r_omega_xy = - 0.1 * (ang_vel[0]**2 + ang_vel[1]**2)
+
+        #Orientation Penalty
+        projected_gravity = self.data.sensordata[self.adr_imu_ori : self.adr_imu_ori + 4]
+        w, x, y, z = projected_gravity
+        g_x = 2*(x*z - w*y)
+        g_y = 2*(y*z + w*x)
+        g_z = 1 - 2*(x*x + y*y)
+
+        gravity = np.array([g_x, g_y, g_z])
+        r_orient = - 0.5 * (np.sum(gravity[0]**2 + gravity[1]**2))
+
+        #Joint Pose penalty
+        r_pose = -0.03 * np.sum((q - self.q_default)**2)
+
+        #Foot slip penalty
         v_fl = self._site_velocity("FL")
         v_fr = self._site_velocity("FR")
         v_rr = self._site_velocity("RR")
@@ -444,6 +507,7 @@ class Quadruped_Env(gym.Env):
                 r_slip -= 0.07 * slip_speed
 
         #Clearance Penalty
+        
         clearance_error = 0
         contacts = [
             (c_fl, "FL"),
@@ -451,51 +515,70 @@ class Quadruped_Env(gym.Env):
             (c_rl, "RL"),   
             (c_rr, "RR")
         ]
-        
-        for contact, name in contacts:
-            if not contact:
-                height = self._foot_height(name)
-                velocity = self._site_velocity(name)
-                v_xy = (velocity[0]**2 + velocity[1]**2)**0.5
-                clearance_error += (height - self.target_clearance_height)**2 * (v_xy**0.5)
+        cmd_active = (np.linalg.norm(self.command[:2]) > 0.1) or (abs(self.target_ang_velocity[2]) > 0.1)
+        if cmd_active:
+            for contact, name in contacts:
+                if not contact:
+                    height = self._foot_clearance(name)
+                    velocity = self._site_velocity(name)
+                    v_xy = (velocity[0]**2 + velocity[1]**2)**0.5
+                    clearance_error += (height - self.target_clearance_height)**2 * (v_xy**0.5)
 
         r_clear = -20.0 * clearance_error 
-
         
-        #Orientation error
-        projected_gravity = self.data.sensordata[self.adr_imu_ori : self.adr_imu_ori + 4]
-        norm_term = 0.0
-        for i in range(len(projected_gravity)):
-            norm_term += projected_gravity[i]**2
-        
-        norm_term = norm_term**0.5
-        projected_gravity = projected_gravity / norm_term
 
-        w, x, y, z = projected_gravity
-        g_x = 2*(x*z - w*y)
-        g_y = 2*(y*z + w*x)
-        g_z = w**2 - x**2 - y**2 + z**2
-        gravity = np.array([g_x, g_y, g_z])
+        #Feet air time reward (paid at touchdown, only when a motion command is active)
+        contact_arr = np.array([c_fl, c_fr, c_rl, c_rr], dtype=bool)
+        self.air_time[~contact_arr] += self.dt
+        first_contact = (self.air_time > 0.0) & contact_arr
+        air_time_capped = np.minimum(self.air_time, self.air_time_max)
+        r_air_time = np.sum((air_time_capped - self.air_time_threshold) * first_contact)
+        cmd_active = (np.linalg.norm(self.command[:2]) > 0.1) or (abs(self.target_ang_velocity[2]) > 0.1)
+        r_air_time = self.air_time_weight * r_air_time if cmd_active else 0.0
+        self.air_time[contact_arr] = 0.0
 
-        r_orient = - 0.5 * np.sum((self.target_orientation - gravity)**2)
-        
-        #energy penalty 
-        r_energy = -0.0015 * np.sum(np.abs(self.torques*qd))
-        
-        penalties = r_smooth + r_pose  + r_omega_xy + r_clear + r_slip + r_energy + r_orient
+        #Energy Penalty
+        r_energy = - 0.0015 * np.sum(np.abs(torques * qd))
 
-        total = r_forward + r_ang_vel + r_z_vel + r_height + penalties
+        #Termination penalty
+        r_terminated = 0.0
+        if self._is_fallen():
+            r_terminated = -3.0
 
-        return total, r_forward, r_pose, r_smooth, r_ang_vel,r_omega_xy, r_z_vel, r_height, r_clear, r_slip,r_energy,r_orient, body_vel, ang_vel
+        penalties = r_smooth + r_pose + r_slip + r_energy + r_orient + r_omega_xy + r_terminated + r_clear
 
+        total = r_forward + r_ang_vel + r_z_vel + r_height + r_air_time + penalties
+
+        penalty_terms = {
+            "r_smooth": r_smooth,
+            "r_pose" : r_pose,
+            "r_slip" : r_slip,
+            "r_energy" : r_energy,
+            "r_orient" : r_orient,
+            "r_omega_xy" : r_omega_xy,
+            "r_terminated" : r_terminated,
+            "r_clear" : r_clear
+        }
+
+        reward_terms = {
+            "r_forward" : r_forward,
+            "r_ang_vel" : r_ang_vel,
+            "r_z_vel" : r_z_vel,
+            "r_height" : r_height,
+            "r_air_time" : r_air_time
+        }
+
+        body_state = {
+            "body_vel" : body_vel,
+            "ang_vel" : ang_vel
+        }
+
+        return total, reward_terms, penalty_terms, body_state
+
+    # TERMINATION CONDITION
     def _is_fallen(self):
         z_height = self.data.qpos[2]
-        roll, pitch = self._get_rpy()
-        terminated = False
-        #Terminated if roll > 29 deg or pitch > 34 deg or base height < 0.18m
-        if abs(roll) > np.deg2rad(29) or abs(pitch) > np.deg2rad(34) or z_height < 0.18:
-            terminated = True
-        return terminated
+        return z_height < 0.18
 
     def render(self, mode='human'):
         if self.viewer is None:

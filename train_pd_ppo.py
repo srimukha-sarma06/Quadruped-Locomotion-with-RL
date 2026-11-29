@@ -1,5 +1,5 @@
 from stable_baselines3 import PPO
-from custom_env_new import Quadruped_Env
+from quadruped_env import Quadruped_Env
 from stable_baselines3.common.vec_env import VecNormalize, SubprocVecEnv
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
