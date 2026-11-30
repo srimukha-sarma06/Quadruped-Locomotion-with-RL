@@ -185,6 +185,14 @@ class Quadruped_Env(gym.Env):
         R = self.data.xmat[self.base_body_id].reshape(3, 3)   # base -> world
         return R.T @ world_ang_vel
     
+    def _get_body_lin_vel(self):
+        # base_lin_vel sensor is in the world frame; rotate it into the base frame so that
+        # [0] is forward, [1] is left and [2] is up relative to the robot. The velocity command
+        # is expressed in this frame.
+        world_lin_vel = self.data.sensordata[self.adr_lin_vel : self.adr_lin_vel + 3]
+        R = self.data.xmat[self.base_body_id].reshape(3, 3)   # base -> world
+        return R.T @ world_lin_vel
+
     def _get_rpy(self):
         # Mujoco Quat is [w, x, y, z]
         q = self.data.qpos[3:7]
@@ -209,8 +217,13 @@ class Quadruped_Env(gym.Env):
         return np.array([roll, pitch])
     
     def _contact_state(self, fid, idx, update):
+        # The force sensor reports the reaction force in the foot-site frame (tilted with the shank)
+        # and with opposite sign to the ground force. Rotate it to the world frame and flip the sign
+        # to get the vertical ground reaction force.
         force = self.data.sensordata[fid : fid + 3]
-        z_force = force[2]
+        site_id = self.site_ids[("FL", "FR", "RL", "RR")[idx]]
+        R_site = self.data.site_xmat[site_id].reshape(3, 3)
+        z_force = -(R_site @ force)[2]
         if self.prev_contacts[idx]:
             contact = z_force > 2.0   # stay contact
         else:
@@ -254,8 +267,8 @@ class Quadruped_Env(gym.Env):
         qpos = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
         qvel = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
 
-        base_lin_vel = self.data.sensordata[self.adr_lin_vel : self.adr_lin_vel + 3]
-        base_ang_vel = self.data.sensordata[self.adr_ang_vel : self.adr_ang_vel + 3]
+        base_lin_vel = self._get_body_lin_vel()
+        base_ang_vel = self._get_body_ang_vel()
 
         #Contact addresses 
         c_fl = self._contact_state(self.adr_cf_fl, 0, False)
@@ -347,7 +360,6 @@ class Quadruped_Env(gym.Env):
             print(f"Energy Penalty: {penalty_terms['r_energy']}")
             print(f"Slip penalty: {penalty_terms['r_slip']}")
             print(f"Clearance Penalty: {penalty_terms['r_clear']}")
-            print(f"Termination Penalty: {penalty_terms['r_terminated']}")
             print("------TOTAL REWARD------")
             print(reward)
             print(f"Total Timesteps: {self.total_timesteps * self.num_envs}")
@@ -416,10 +428,6 @@ class Quadruped_Env(gym.Env):
         vy_mult = np.random.choice(self.random_mult)
         wz_mult = np.random.choice(self.random_mult)
 
-        target_vx *= vx_mult
-        target_vy *= vy_mult
-        target_wz *= wz_mult
-
         speed = np.hypot(target_vx, target_vy)
         if speed > self.max_speed:
             scale = self.max_speed / speed
@@ -451,15 +459,15 @@ class Quadruped_Env(gym.Env):
         q = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
         qd = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
 
-        body_vel = self.data.sensordata[self.adr_lin_vel : self.adr_lin_vel + 3]
-        ang_vel = self.data.sensordata[self.adr_ang_vel : self.adr_ang_vel + 3]
-        
+        body_vel = self._get_body_lin_vel()
+        ang_vel = self._get_body_ang_vel()
+
         forward_vel = body_vel[0]
         self.last_forward_vel = forward_vel
 
         #FORWARD VELOCITY REWARD
         error = (body_vel[0] - self.command[0])**2 + (body_vel[1] - self.command[1])**2
-        r_forward = 8.0 * np.exp(- 5*error)
+        r_forward = 6.0 * np.exp(- 5*error)
 
         #Angular Velocity Tracking 
         error_ang_vel = (ang_vel[2] - self.target_ang_velocity[2])**2
@@ -486,7 +494,7 @@ class Quadruped_Env(gym.Env):
         c_rr = self._contact_state(self.adr_cf_rr, 3, True)
 
         #Roll and pitch penalties 
-        r_omega_xy = - 1.5 * (ang_vel[0]**2 + ang_vel[1]**2)
+        r_omega_xy = - 3.0 * (ang_vel[0]**2 + ang_vel[1]**2)
 
         #Orientation Penalty
         projected_gravity = self.data.sensordata[self.adr_imu_ori : self.adr_imu_ori + 4]
@@ -548,12 +556,8 @@ class Quadruped_Env(gym.Env):
         #Energy Penalty
         r_energy = - 0.0015 * np.sum(np.abs(torques * qd))
 
-        #Termination penalty
-        r_terminated = 0.0
-        if self._is_fallen():
-            r_terminated = -3.0
 
-        penalties = r_smooth + r_pose + r_slip + r_energy + r_orient + r_omega_xy + r_terminated + r_clear
+        penalties = r_smooth + r_pose + r_slip + r_energy + r_orient + r_omega_xy + r_clear
 
         total = r_forward + r_ang_vel + r_air_time + penalties
 
@@ -564,7 +568,6 @@ class Quadruped_Env(gym.Env):
             "r_energy" : r_energy,
             "r_orient" : r_orient,
             "r_omega_xy" : r_omega_xy,
-            "r_terminated" : r_terminated,
             "r_clear" : r_clear
         }
 

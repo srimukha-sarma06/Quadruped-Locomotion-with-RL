@@ -185,6 +185,14 @@ class Quadruped_Env(gym.Env):
         R = self.data.xmat[self.base_body_id].reshape(3, 3)   # base -> world
         return R.T @ world_ang_vel
 
+    def _get_body_lin_vel(self):
+        # base_lin_vel sensor is in the world frame; rotate it into the base frame so that
+        # [0] is forward, [1] is left and [2] is up relative to the robot. The velocity command
+        # is expressed in this frame.
+        world_lin_vel = self.data.sensordata[self.adr_lin_vel : self.adr_lin_vel + 3]
+        R = self.data.xmat[self.base_body_id].reshape(3, 3)   # base -> world
+        return R.T @ world_lin_vel
+
     def _get_rpy(self):
         # Mujoco Quat is [w, x, y, z]
         q = self.data.qpos[3:7]
@@ -210,7 +218,9 @@ class Quadruped_Env(gym.Env):
     
     def _contact_state(self, fid, idx, update):
         force = self.data.sensordata[fid : fid + 3]
-        z_force = force[2]
+        site_id = self.site_ids[("FL", "FR", "RL", "RR")[idx]]
+        R_site = self.data.site_xmat[site_id].reshape(3, 3)
+        z_force = -(R_site @ force)[2]   # world-frame vertical ground force (sensor sign is flipped)
         if self.prev_contacts[idx]:
             contact = z_force > 2.0   # stay contact
         else:
@@ -254,7 +264,7 @@ class Quadruped_Env(gym.Env):
         qpos = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
         qvel = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
 
-        base_lin_vel = self.data.sensordata[self.adr_lin_vel : self.adr_lin_vel + 3]
+        base_lin_vel = self._get_body_lin_vel()
         base_ang_vel = self._get_body_ang_vel()
 
         #Contact addresses
@@ -411,10 +421,6 @@ class Quadruped_Env(gym.Env):
         vy_mult = np.random.choice(self.random_mult)
         wz_mult = np.random.choice(self.random_mult)
 
-        target_vx *= vx_mult
-        target_vy *= vy_mult
-        target_wz *= wz_mult
-
         speed = np.hypot(target_vx, target_vy)
         if speed > self.max_speed:
             scale = self.max_speed / speed
@@ -444,7 +450,7 @@ class Quadruped_Env(gym.Env):
         q = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
         qd = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
 
-        body_vel = self.data.sensordata[self.adr_lin_vel : self.adr_lin_vel + 3]
+        body_vel = self._get_body_lin_vel()
         ang_vel = self._get_body_ang_vel()
 
         forward_vel = body_vel[0]
@@ -452,7 +458,7 @@ class Quadruped_Env(gym.Env):
 
         #FORWARD VELOCITY REWARD
         error = (body_vel[0] - self.command[0])**2 + (body_vel[1] - self.command[1])**2
-        r_forward = 8.0 * np.exp(- 5*error)
+        r_forward = 6.0 * np.exp(- 5*error)
 
         #Angular Velocity Tracking 
         error_ang_vel = (ang_vel[2] - self.target_ang_velocity[2])**2
@@ -473,7 +479,7 @@ class Quadruped_Env(gym.Env):
         r_smooth = -1.0 * np.sum(np.square(action - prev_action)) - 0.5*np.sum(np.square(action - prev_prev))
 
         #Roll and pitch penalties 
-        r_omega_xy = - 1.5 * (ang_vel[0]**2 + ang_vel[1]**2)
+        r_omega_xy = - 3.0 * (ang_vel[0]**2 + ang_vel[1]**2)
 
         #Joint Pose penalty
         r_pose = -0.03 * np.sum((q - self.q_default)**2)

@@ -1,10 +1,11 @@
 from stable_baselines3 import PPO
-from quadruped_env_paper_2 import Quadruped_Env
+from quadruped_env import Quadruped_Env
 from stable_baselines3.common.vec_env import VecNormalize, SubprocVecEnv
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
 import torch.nn as nn
 from stable_baselines3.common.callbacks import BaseCallback
+
 
 class VelocityLogger(BaseCallback):
     def _on_step(self):
@@ -42,13 +43,13 @@ if __name__ == '__main__':
 
     checkpoint = CheckpointCallback(
         save_freq=10_000_000 // num_envs,
-        save_path="./checkpoints/git_repo_3_retrain_2",
-        name_prefix="git_repo_3"
+        save_path="./checkpoints/paper_2",
+        name_prefix="paper_2"
     )
 
     eval_callback = EvalCallback(
         env,
-        best_model_save_path="./best_model/",
+        best_model_save_path="./paper_2_best_model/",
         log_path="./logs/",
         eval_freq = 100000,
         deterministic=True,
@@ -65,9 +66,9 @@ if __name__ == '__main__':
         ent_coef=0.002,         
         device="cpu",
         vf_coef=0.5,
-        n_epochs=10,
+        n_epochs=5,
         n_steps=4096,
-        batch_size=1024,
+        batch_size=2048,
         policy_kwargs=policy_kwargs,
         max_grad_norm = 0.5,
         verbose=1,
@@ -83,6 +84,6 @@ if __name__ == '__main__':
         raise
 
     finally:
-        model.save("git_repo_3_retrain_2")
-        env.save("git_repo_3_retrain_2.pkl")
+        model.save("paper_2")
+        env.save("paper_2.pkl")
 
