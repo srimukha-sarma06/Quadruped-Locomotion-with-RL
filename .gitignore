@@ -8,12 +8,13 @@ custom_env_final.py
 /working_gaits
 
 # MuJoCo models and meshes
-*.xml
+m2_metal.xml
+mjmodel.xml
 *.STL
 *.stl
 *.obj
 *.dae
-/mjcf
+
 /meshes
 
 # Trained models, normalization stats, checkpoints
