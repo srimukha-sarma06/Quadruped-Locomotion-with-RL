@@ -30,3 +30,5 @@ mjmodel.xml
 /ppo_logs_3
 *.log
 events.out.tfevents.*
+train_pd_ppo_skrl.py
+

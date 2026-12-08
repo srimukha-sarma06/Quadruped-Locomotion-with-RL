@@ -2,6 +2,7 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 import mujoco
+import mujoco.viewer
 class Quadruped_Env(gym.Env):
     metadata = {'render_modes' : ['human'], "render_fps": 60}
     def __init__(self, render_mode=None, xml_path=None, enable_curriculum = True):
@@ -37,6 +38,29 @@ class Quadruped_Env(gym.Env):
         #Domain Randomization(body mass, friction initial values)
         self.default_friction = self.model.geom_friction[:, 0].copy()
         self.default_body_mass = self.model.body_mass[self.base_body_id]
+        self.default_body_masses = self.model.body_mass.copy()
+        self.default_body_inertia = self.model.body_inertia.copy()
+        self.default_base_ipos = self.model.body_ipos[self.base_body_id].copy()
+
+        # Observation noise (std, physical units). MuJoCo does NOT apply the `noise` attribute of the
+        # sensors in the XML, so the noise is added here, to the observation only (rewards use clean values).
+        self.add_obs_noise = True
+        self.noise_std = {
+            "qpos": 0.01,      # rad, encoder
+            "qvel": 0.5,       # rad/s, differentiated encoder
+            "ang_vel": 0.1,    # rad/s, gyro
+            "lin_vel": 0.1,    # m/s, state estimator
+            "gravity": 0.02,   # unit-vector components, IMU orientation
+        }
+
+        # Random pushes: a horizontal velocity kick applied to the base every few seconds
+        self.push_enabled = True
+        self.push_speed = 0.3              # max kick (m/s)
+        self.push_interval = (200, 400)    # policy steps between pushes (4 - 8 s)
+        self.next_push_step = 200
+
+        # Per-episode motor strength scale
+        self.motor_strength = np.ones(12)
 
         # We use the BODY names for collision checking
         self.calves = ["FL_shank_link", "FR_shank_link", "RL_shank_link", "RR_shank_link"]
@@ -62,7 +86,7 @@ class Quadruped_Env(gym.Env):
         self.prev_action = np.zeros(12)
 
         #target height for foot clearance
-        self.target_clearance_height = 0.08
+        self.target_clearance_height = 0.06
         
         #target angular velocity 
         self.target_ang_velocity = np.array([0.0, 0.0, 0.0])
@@ -286,6 +310,14 @@ class Quadruped_Env(gym.Env):
 
         gravity = np.array([g_x, g_y, g_z])
 
+        if self.add_obs_noise:
+            n = self.noise_std
+            qpos = np.asarray(qpos) + np.random.normal(0.0, n["qpos"], 12)
+            qvel = np.asarray(qvel) + np.random.normal(0.0, n["qvel"], 12)
+            base_ang_vel = base_ang_vel + np.random.normal(0.0, n["ang_vel"], 3)
+            base_lin_vel = base_lin_vel + np.random.normal(0.0, n["lin_vel"], 3)
+            gravity = gravity + np.random.normal(0.0, n["gravity"], 3)
+
         last_action = self.last_action
         '''
         observations contain:
@@ -320,11 +352,18 @@ class Quadruped_Env(gym.Env):
         action = np.clip(action, -1.0, 1.0) 
         q_des = self.q_default + action * self.q_range
 
+        if self.push_enabled and self.step_count == self.next_push_step:
+            angle = np.random.uniform(0.0, 2 * np.pi)
+            speed = np.random.uniform(0.0, self.push_speed)
+            self.data.qvel[0] += speed * np.cos(angle)   # free-joint linear velocity is in the world frame
+            self.data.qvel[1] += speed * np.sin(angle)
+            self.next_push_step += np.random.randint(self.push_interval[0], self.push_interval[1])
+
         for _ in range(20):
             q = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
             qd = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
             torques = self.Kp * (q_des - q) - self.Kd * qd
-            torques = np.clip(torques, -self.torque_limit, self.torque_limit)
+            torques = np.clip(torques, -self.torque_limit, self.torque_limit) * self.motor_strength
             self.data.ctrl[:] = torques
             mujoco.mj_step(self.model, self.data)
 
@@ -354,6 +393,8 @@ class Quadruped_Env(gym.Env):
             print(f"Smoothness Penalty: {penalty_terms['r_smooth']}")
             print(f"Z Velocity Penalty: {penalty_terms['r_z_vel']}")
             print(f"Height Penalty: {penalty_terms['r_height']}")
+            print(f"Slip Penalty: {penalty_terms['r_slip']}")
+            print(f"Clearance Penalty: {penalty_terms['r_clear']}")
             print("------TOTAL REWARD------")
             print(reward)
             print(f"Total Timesteps: {self.total_timesteps * self.num_envs}")
@@ -368,15 +409,26 @@ class Quadruped_Env(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        mujoco.mj_resetData(self.model, self.data)
 
-        #Random values for friction
-        friction_mult = np.random.uniform(0.8, 1.2)
+        #Random values for friction (the effective contact friction is the max of the two geoms, so floor and feet are scaled together)
+        friction_mult = np.random.uniform(0.5, 1.25)
         self.model.geom_friction[:, 0] = self.default_friction * friction_mult
 
-        #Random values for mass
-        body_mass_mult = np.random.uniform(0.9, 1.1)
-        self.model.body_mass[self.base_body_id] = self.default_body_mass * body_mass_mult 
+        #Random link masses: base +-15%, other links +-10%; inertia scales with mass
+        mass_mult = np.random.uniform(0.9, 1.1, self.model.nbody)
+        mass_mult[self.base_body_id] = np.random.uniform(0.85, 1.15)
+        self.model.body_mass[:] = self.default_body_masses * mass_mult
+        self.model.body_inertia[:] = self.default_body_inertia * mass_mult[:, None]
+
+        #Random base centre-of-mass offset (+-2 cm in x and y)
+        self.model.body_ipos[self.base_body_id] = self.default_base_ipos + np.array(
+            [np.random.uniform(-0.02, 0.02), np.random.uniform(-0.02, 0.02), 0.0])
+        mujoco.mj_setConst(self.model, self.data)   # refresh derived mass quantities
+        mujoco.mj_resetData(self.model, self.data)
+
+        #Random motor strength
+        self.motor_strength = np.random.uniform(0.9, 1.1, 12)
+        self.next_push_step = np.random.randint(self.push_interval[0], self.push_interval[1])
 
         #Random values for Kp in +- 5 for dynamic randomization(only for post training)
         self.Kp_leg  = np.random.uniform(23, 27)
@@ -450,7 +502,7 @@ class Quadruped_Env(gym.Env):
         q = [self.data.sensordata[self.joint_ids[i]] for i in range(len(self.joint_ids))]
         qd = [self.data.sensordata[self.joint_vel_ids[i]] for i in range(len(self.joint_vel_ids))]
 
-        body_vel = self._get_body_lin_vel()
+        body_vel = self._get_body_lin_vel() #this was world frame ig
         ang_vel = self._get_body_ang_vel()
 
         forward_vel = body_vel[0]
@@ -458,33 +510,77 @@ class Quadruped_Env(gym.Env):
 
         #FORWARD VELOCITY REWARD
         error = (body_vel[0] - self.command[0])**2 + (body_vel[1] - self.command[1])**2
-        r_forward = 6.0 * np.exp(- 5*error)
+        r_forward = 8.0 * np.exp(- 5*error) #changed from 8.0
 
         #Angular Velocity Tracking 
         error_ang_vel = (ang_vel[2] - self.target_ang_velocity[2])**2
         r_ang_vel = 2.5 * np.exp(- 5*error_ang_vel)
 
-
         #Height penalty
         z_length = self.data.qpos[2]
-        r_height = - 20* (z_length - 0.27)**2
+        r_height = - 50* (z_length - 0.27)**2
 
         #Z velocity Penalty
         
         z_vel = body_vel[2]
-        r_z_vel = -2* (z_vel - self.command[2])**2
-
+        r_z_vel = -10* (z_vel - self.command[2])**2
 
         #Action Smoothness Penalty
         r_smooth = -1.0 * np.sum(np.square(action - prev_action)) - 0.5*np.sum(np.square(action - prev_prev))
 
         #Roll and pitch penalties 
-        r_omega_xy = - 3.0 * (ang_vel[0]**2 + ang_vel[1]**2)
+        r_omega_xy = -1.5 * (ang_vel[0]**2 + ang_vel[1]**2) #changed from -1.5
+
+        c_fl = self._contact_state(self.adr_cf_fl, 0, True)
+        c_fr = self._contact_state(self.adr_cf_fr, 1, True)
+        c_rl = self._contact_state(self.adr_cf_rl, 2, True)
+        c_rr = self._contact_state(self.adr_cf_rr, 3, True)
+
+        v_fl = self._site_velocity("FL")
+        v_fr = self._site_velocity("FR")
+        v_rr = self._site_velocity("RR")
+        v_rl = self._site_velocity("RL")
+
+        r_slip = 0.0
+
+        for contact, vel in ((c_fl, v_fl), (c_fr, v_fr), (c_rl, v_rl), (c_rr, v_rr)):
+            if contact:
+                slip_speed = vel[0]**2 + vel[1]**2
+                r_slip -= 0.07 * slip_speed
+
+        '''
+        contact_arr = np.array([c_fl, c_fr, c_rl, c_rr], dtype=bool)
+        self.air_time[~contact_arr] += self.dt
+        first_contact = (self.air_time > 0.0) & contact_arr
+        air_time_capped = np.minimum(self.air_time, self.air_time_max)
+        r_air_time = np.sum((air_time_capped - self.air_time_threshold) * first_contact)
+        cmd_active = (np.linalg.norm(self.command[:2]) > 0.1) or (abs(self.target_ang_velocity[2]) > 0.1)
+        r_air_time = self.air_time_weight * r_air_time if cmd_active else 0.0
+        self.air_time[contact_arr] = 0.0
+        '''
+
+        clearance_error = 0
+        contacts = [
+            (c_fl, "FL"),
+            (c_fr, "FR"),
+            (c_rl, "RL"),   
+            (c_rr, "RR")
+        ]
+        cmd_active = (np.linalg.norm(self.command[:2]) > 0.1) or (abs(self.target_ang_velocity[2]) > 0.1)
+        if cmd_active:
+            for contact, name in contacts:
+                if not contact:
+                    height = self._foot_clearance(name)
+                    velocity = self._site_velocity(name)
+                    v_xy = (velocity[0]**2 + velocity[1]**2)**0.5
+                    clearance_error += (height - self.target_clearance_height)**2 * (v_xy**0.5)
+
+        r_clear = -25.0 * clearance_error 
 
         #Joint Pose penalty
         r_pose = -0.03 * np.sum((q - self.q_default)**2)
 
-        penalties = r_smooth + r_pose + r_omega_xy + r_height + r_z_vel
+        penalties = r_smooth + r_pose + r_omega_xy + r_height + r_z_vel + r_slip + r_clear
 
         total = r_forward + r_ang_vel + penalties
 
@@ -493,7 +589,9 @@ class Quadruped_Env(gym.Env):
             "r_pose" : r_pose,
             "r_z_vel" : r_z_vel,
             "r_height" : r_height,
-            "r_omega_xy" : r_omega_xy
+            "r_omega_xy" : r_omega_xy,
+            "r_slip" : r_slip,
+            "r_clear" : r_clear
         }
 
         reward_terms = {

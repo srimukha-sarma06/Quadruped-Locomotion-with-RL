@@ -1,5 +1,5 @@
 from stable_baselines3 import PPO
-from quadruped_env import Quadruped_Env
+from quadruped_env_paper_2 import Quadruped_Env
 from stable_baselines3.common.vec_env import VecNormalize, SubprocVecEnv
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
@@ -9,8 +9,8 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 class VelocityLogger(BaseCallback):
     def _on_step(self):
-        vel = self.training_env.get_attr("last_forward_vel")[0]
-        self.logger.record("robot/forward_velocity", vel)
+        vel = self.training_env.get_attr("last_forward_vel")
+        self.logger.record("robot/forward_velocity", f"{vel[0]}x, {vel[1]}y, {vel[2]}z")
         return True
     
 if __name__ == '__main__':
@@ -43,13 +43,14 @@ if __name__ == '__main__':
 
     checkpoint = CheckpointCallback(
         save_freq=10_000_000 // num_envs,
-        save_path="./checkpoints/paper_2",
-        name_prefix="paper_2"
+        save_path="./checkpoints/run_3",
+        name_prefix="run_3",
+        save_vecnormalize=True
     )
 
     eval_callback = EvalCallback(
         env,
-        best_model_save_path="./paper_2_best_model/",
+        best_model_save_path="./run_3/",
         log_path="./logs/",
         eval_freq = 100000,
         deterministic=True,
@@ -66,7 +67,7 @@ if __name__ == '__main__':
         ent_coef=0.002,         
         device="cpu",
         vf_coef=0.5,
-        n_epochs=5,
+        n_epochs=6,
         n_steps=4096,
         batch_size=2048,
         policy_kwargs=policy_kwargs,
@@ -76,7 +77,7 @@ if __name__ == '__main__':
     )
     try:
         model.learn(
-            total_timesteps=50_000_000,
+            total_timesteps=100_000_000,
             callback=[checkpoint, VelocityLogger(), eval_callback],
         )
     except Exception as e:
@@ -84,6 +85,6 @@ if __name__ == '__main__':
         raise
 
     finally:
-        model.save("paper_2")
-        env.save("paper_2.pkl")
+        model.save("run_3")
+        env.save("run_3.pkl")
 
